@@ -35,17 +35,27 @@ CACHE_FILE       = os.environ.get("CACHE_FILE", "face_cache.pkl")
 TOLERANCE        = float(os.environ.get("FACE_TOLERANCE", "0.35"))  # similitud coseno: 0.5=estricto / 0.3=permisivo
 
 # ── CREDENCIALES GOOGLE ──────────────────────────────────────────────────
-# En Railway se setea GOOGLE_CREDENTIALS_JSON con el contenido base64 del JSON.
-# Localmente se usa el archivo credentials.json directamente.
-_CREDENTIALS_FILE = os.environ.get("GOOGLE_CREDENTIALS", "credentials.json")
+# Acepta base64 en GOOGLE_CREDENTIALS_JSON o GOOGLE_CREDENTIALS,
+# o una ruta a archivo local (uso local).
+def _resolve_credentials() -> str:
+    for var in ("GOOGLE_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS"):
+        val = os.environ.get(var, "")
+        if not val:
+            continue
+        # Si no es una ruta de archivo existente, asumir que es base64
+        if not os.path.exists(val):
+            try:
+                decoded = base64.b64decode(val).decode("utf-8")
+                tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False)
+                tmp.write(decoded)
+                tmp.flush()
+                return tmp.name
+            except Exception:
+                continue
+        return val
+    return "credentials.json"
 
-_creds_json_b64 = os.environ.get("GOOGLE_CREDENTIALS_JSON", "")
-if _creds_json_b64:
-    _decoded = base64.b64decode(_creds_json_b64).decode("utf-8")
-    _tmp_creds = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False)
-    _tmp_creds.write(_decoded)
-    _tmp_creds.flush()
-    _CREDENTIALS_FILE = _tmp_creds.name
+_CREDENTIALS_FILE = _resolve_credentials()
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 WORKERS      = int(os.environ.get("CACHE_WORKERS", "6"))
