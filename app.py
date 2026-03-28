@@ -203,41 +203,51 @@ def process_photo(photo: dict, cache_existing: dict, force: bool) -> dict:
         return {"fid": fid, "status": "error", "metadata": photo, "encodings": []}
 
 
+_build_progress = {"running": False, "total": 0, "done": 0, "processed": 0, "skipped": 0, "errors": 0}
+_build_lock = threading.Lock()
+
+
 def build_cache(force: bool = False):
     """Descarga y procesa fotos en paralelo con ThreadPoolExecutor."""
+    global _build_progress
     cache          = {} if force else load_cache()
     cache_lock     = threading.Lock()
     photos         = list_drive_photos()
-    processed      = 0
-    skipped        = 0
-    errors         = 0
-    save_counter   = 0
+
+    with _build_lock:
+        _build_progress = {"running": True, "total": len(photos), "done": 0, "processed": 0, "skipped": 0, "errors": 0}
 
     print(f"  Iniciando con {WORKERS} workers paralelos...")
 
-    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-        futures = {ex.submit(process_photo, p, cache, force): p for p in photos}
-        for future in as_completed(futures):
-            result = future.result()
-            with cache_lock:
-                cache[result["fid"]] = {
-                    "metadata":  result["metadata"],
-                    "encodings": result["encodings"],
-                }
-                if result["status"] == "ok":
-                    processed += 1
-                elif result["status"] == "skipped":
-                    skipped += 1
-                else:
-                    errors += 1
+    try:
+        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+            futures = {ex.submit(process_photo, p, cache, force): p for p in photos}
+            save_counter = 0
+            for future in as_completed(futures):
+                result = future.result()
+                with cache_lock:
+                    cache[result["fid"]] = {
+                        "metadata":  result["metadata"],
+                        "encodings": result["encodings"],
+                    }
+                    save_counter += 1
+                    with _build_lock:
+                        _build_progress["done"] += 1
+                        if result["status"] == "ok":
+                            _build_progress["processed"] += 1
+                        elif result["status"] == "skipped":
+                            _build_progress["skipped"] += 1
+                        else:
+                            _build_progress["errors"] += 1
 
-                save_counter += 1
-                if save_counter % SAVE_EVERY == 0:
-                    save_cache(cache)
-                    print(f"  💾 Guardado parcial ({save_counter}/{len(photos)})")
+                    if save_counter % SAVE_EVERY == 0:
+                        save_cache(cache)
+                        print(f"  Guardado parcial ({save_counter}/{len(photos)})")
 
-    save_cache(cache)
-    return {"total": len(photos), "processed": processed, "skipped": skipped, "errors": errors}
+        save_cache(cache)
+    finally:
+        with _build_lock:
+            _build_progress["running"] = False
 
 
 # ── ENDPOINTS ────────────────────────────────────────────────────────────
@@ -301,17 +311,25 @@ def search_face():
 
 @app.route("/api/build-cache", methods=["POST"])
 def build_cache_endpoint():
-    """Construye/actualiza el caché de encodings. Protegido por header X-Admin-Secret."""
+    """Inicia la construcción del caché en background. Protegido por X-Admin-Secret."""
     if request.headers.get("X-Admin-Secret", "") != ADMIN_SECRET:
         return jsonify({"error": "No autorizado."}), 401
     if not DRIVE_FOLDER_ID:
         return jsonify({"error": "DRIVE_FOLDER_ID no configurado."}), 500
+    with _build_lock:
+        if _build_progress["running"]:
+            return jsonify({"error": "Ya hay un proceso corriendo.", **_build_progress}), 409
     force = request.args.get("force", "false").lower() == "true"
-    try:
-        result = build_cache(force=force)
-        return jsonify({"message": "Caché actualizado.", **result})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    threading.Thread(target=build_cache, args=(force,), daemon=True).start()
+    return jsonify({"message": "Proceso iniciado. Consultá /api/build-progress para ver el avance."})
+
+
+@app.route("/api/build-progress", methods=["GET"])
+def build_progress():
+    with _build_lock:
+        progress = dict(_build_progress)
+    pct = round(progress["done"] / progress["total"] * 100, 1) if progress["total"] else 0
+    return jsonify({**progress, "percent": pct})
 
 
 @app.route("/api/status", methods=["GET"])
