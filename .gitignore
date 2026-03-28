@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+*.pyc
+.env
+credentials.json
+face_cache.pkl
+*.pkl
